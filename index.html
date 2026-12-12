@@ -1,0 +1,234 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Basic WebXR Shooter</title>
+  <style>
+    body { margin: 0; overflow: hidden; background: #111; font-family: sans-serif; }
+    #hud {
+      position: fixed; top: 12px; left: 12px; color: #0f0;
+      background: rgba(0,0,0,0.6); padding: 8px 12px; border-radius: 6px;
+      pointer-events: none; font-size: 14px;
+    }
+    #crosshair {
+      position: fixed; top: 50%; left: 50%; width: 10px; height: 10px;
+      margin: -5px 0 0 -5px; border: 2px solid #0f0; border-radius: 50%;
+      pointer-events: none;
+    }
+  </style>
+</head>
+<body>
+  <div id="hud">Click screen: WASD move, Space jump, Click shoot | VR: Triggers shoot, A/X jump, Sticks move</div>
+  <div id="crosshair"></div>
+
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://unpkg.com/three@0.170.0/build/three.module.js",
+        "three/addons/": "https://unpkg.com/three@0.170.0/examples/jsm/"
+      }
+    }
+  </script>
+
+  <script type="module">
+    import * as THREE from 'three';
+    import { VRButton } from 'three/addons/webxr/VRButton.js';
+
+    // Scene & Renderer
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x1a1a2e);
+    const camera = new THREE.PerspectiveCamera(70, innerWidth / innerHeight, 0.1, 100);
+    const renderer = new THREE.WebGLRenderer({ antialias: false });
+    renderer.setSize(innerWidth, innerHeight);
+    renderer.xr.enabled = true;
+    document.body.appendChild(renderer.domElement);
+    document.body.appendChild(VRButton.createButton(renderer));
+
+    // Player Rig (so VR + WASD + Jumping all move the same parent)
+    const rig = new THREE.Group();
+    rig.position.set(0, 1.6, 5);
+    rig.add(camera);
+    scene.add(rig);
+
+    // Basic Lighting & Floor
+    scene.add(new THREE.HemisphereLight(0xffffff, 0x444444, 1.5));
+    const grid = new THREE.GridHelper(40, 40, 0x00ff88, 0x333355);
+    scene.add(grid);
+
+    // Targets
+    const targets = [];
+    const targetGeo = new THREE.BoxGeometry(1, 1, 1);
+    for (let i = 0; i < 6; i++) {
+      const mat = new THREE.MeshLambertMaterial({ color: 0xff3355 });
+      const box = new THREE.Mesh(targetGeo, mat);
+      box.position.set((i - 2.5) * 2.5, 1.5 + (i % 2), -6 - (i % 3) * 2);
+      box.userData.hitTimer = 0;
+      scene.add(box);
+      targets.push(box);
+    }
+
+    // Simple Laser Lines & Audio Beep for Hit Feedback
+    const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    function beep(freq = 600) {
+      if (audioCtx.state === 'suspended') audioCtx.resume();
+      const osc = audioCtx.createOscillator();
+      const gain = audioCtx.createGain();
+      osc.frequency.value = freq;
+      gain.gain.setValueAtTime(0.1, audioCtx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + 0.1);
+      osc.connect(gain); gain.connect(audioCtx.destination);
+      osc.start(); osc.stop(audioCtx.currentTime + 0.1);
+    }
+
+    const raycaster = new THREE.Raycaster();
+    const lasers = [];
+    function shoot(origin, dir) {
+      beep(300);
+      raycaster.set(origin, dir);
+      const hits = raycaster.intersectObjects(targets);
+      let endPoint = origin.clone().addScaledVector(dir, 30);
+
+      if (hits.length > 0) {
+        const hit = hits[0].object;
+        endPoint = hits[0].point;
+        hit.material.color.setHex(0x00ff88);
+        hit.scale.set(1.3, 1.3, 1.3);
+        hit.userData.hitTimer = 0.25;
+        beep(880);
+      }
+
+      const geo = new THREE.BufferGeometry().setFromPoints([origin, endPoint]);
+      const line = new THREE.Line(geo, new THREE.LineBasicMaterial({ color: 0xffff00 }));
+      line.userData.life = 0.08;
+      scene.add(line);
+      lasers.push(line);
+    }
+
+    // VR Controllers (Gun meshes + Trigger events)
+    const controllers = [0, 1].map(i => {
+      const ctrl = renderer.xr.getController(i);
+      const gun = new THREE.Mesh(
+        new THREE.BoxGeometry(0.05, 0.08, 0.25),
+        new THREE.MeshLambertMaterial({ color: 0x888888 })
+      );
+      ctrl.add(gun);
+      ctrl.addEventListener('selectstart', () => {
+        const pos = new THREE.Vector3();
+        const quat = new THREE.Quaternion();
+        ctrl.getWorldPosition(pos);
+        ctrl.getWorldQuaternion(quat);
+        const dir = new THREE.Vector3(0, 0, -1).applyQuaternion(quat);
+        shoot(pos, dir);
+      });
+      rig.add(ctrl);
+      return ctrl;
+    });
+
+    // Desktop WASD + Mouse Look + Jump
+    const keys = {};
+    let yaw = 0, pitch = 0, vy = 0, onGround = true;
+    addEventListener('keydown', e => {
+      keys[e.code] = true;
+      if (e.code === 'Space' && onGround) { vy = 6; onGround = false; }
+    });
+    addEventListener('keyup', e => keys[e.code] = false);
+
+    renderer.domElement.addEventListener('click', () => {
+      if (!renderer.xr.isPresenting) {
+        if (document.pointerLockElement !== renderer.domElement) {
+          renderer.domElement.requestPointerLock();
+        } else {
+          const pos = new THREE.Vector3();
+          const dir = new THREE.Vector3();
+          camera.getWorldPosition(pos);
+          camera.getWorldDirection(dir);
+          shoot(pos, dir);
+        }
+      }
+    });
+
+    addEventListener('mousemove', e => {
+      if (document.pointerLockElement === renderer.domElement) {
+        yaw -= e.movementX * 0.002;
+        pitch = Math.max(-1.5, Math.min(1.5, pitch - e.movementY * 0.002));
+        camera.rotation.set(pitch, yaw, 0, 'YXZ');
+      }
+    });
+
+    addEventListener('resize', () => {
+      camera.aspect = innerWidth / innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(innerWidth, innerHeight);
+    });
+
+    // Game Loop
+    const clock = new THREE.Clock();
+    renderer.setAnimationLoop(() => {
+      const dt = Math.min(clock.getDelta(), 0.05);
+
+      // Desktop movement
+      const forward = new THREE.Vector3();
+      camera.getWorldDirection(forward);
+      forward.y = 0; forward.normalize();
+      const right = new THREE.Vector3().crossVectors(forward, new THREE.Vector3(0, 1, 0));
+
+      const speed = 5 * dt;
+      if (keys['KeyW']) rig.position.addScaledVector(forward, speed);
+      if (keys['KeyS']) rig.position.addScaledVector(forward, -speed);
+      if (keys['KeyD']) rig.position.addScaledVector(right, speed);
+      if (keys['KeyA']) rig.position.addScaledVector(right, -speed);
+
+      // VR Thumbstick Move + A/X Button Jump
+      const session = renderer.xr.getSession();
+      if (session) {
+        for (const src of session.inputSources) {
+          if (!src.gamepad) continue;
+          const axes = src.gamepad.axes;
+          if (axes.length >= 4) {
+            if (Math.abs(axes[2]) > 0.15) rig.position.addScaledVector(right, axes[2] * speed);
+            if (Math.abs(axes[3]) > 0.15) rig.position.addScaledVector(forward, -axes[3] * speed);
+          }
+          // Button 4 is A/X on Quest Touch controllers
+          if (src.gamepad.buttons[4]?.pressed && onGround) {
+            vy = 6; onGround = false;
+          }
+        }
+      }
+
+      // Gravity & Floor Collision
+      const floorY = renderer.xr.isPresenting ? 0 : 1.6;
+      vy -= 15 * dt;
+      rig.position.y += vy * dt;
+      if (rig.position.y <= floorY) {
+        rig.position.y = floorY;
+        vy = 0;
+        onGround = true;
+      }
+
+      // Target Hit Feedback Reset
+      for (const t of targets) {
+        if (t.userData.hitTimer > 0) {
+          t.userData.hitTimer -= dt;
+          if (t.userData.hitTimer <= 0) {
+            t.material.color.setHex(0xff3355);
+            t.scale.set(1, 1, 1);
+          }
+        }
+      }
+
+      // Fade Laser Beams
+      for (let i = lasers.length - 1; i >= 0; i--) {
+        lasers[i].userData.life -= dt;
+        if (lasers[i].userData.life <= 0) {
+          scene.remove(lasers[i]);
+          lasers[i].geometry.dispose();
+          lasers.splice(i, 1);
+        }
+      }
+
+      renderer.render(scene, camera);
+    });
+  </script>
+</body>
+</html>
